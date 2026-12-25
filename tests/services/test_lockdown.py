@@ -476,3 +476,53 @@ async def test_create_using_mobdev2_without_a_hostname_takes_the_first_paired_de
         await lockdown_module.create_using_mobdev2()
     with pytest.raises(DeviceNotFoundError):
         await lockdown_module.create_using_mobdev2(udid="UDID")
+
+
+@pytest.mark.asyncio
+async def test_tcp_lockdown_uses_wifi_connect_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_timeouts: list[float] = []
+    forwarded_timeouts: list[float] = []
+    fake_service = cast(ServiceConnection, object())
+    fake_client = object()
+
+    async def fake_service_create_using_tcp(
+        hostname: str,
+        port: int,
+        keep_alive: bool = True,
+        create_connection_timeout: float = 1.0,
+        open_connection: Any = None,
+        ssl_context: Any = None,
+        strip_ssl: bool = False,
+    ) -> ServiceConnection:
+        seen_timeouts.append(create_connection_timeout)
+        return fake_service
+
+    async def fake_tcp_lockdown_create(service: ServiceConnection, **kwargs: Any) -> Any:
+        assert service is fake_service
+        forwarded_timeouts.append(kwargs["create_connection_timeout"])
+        return fake_client
+
+    monkeypatch.setattr(ServiceConnection, "create_using_tcp", fake_service_create_using_tcp)
+    monkeypatch.setattr(TcpLockdownClient, "create", fake_tcp_lockdown_create)
+
+    assert await lockdown_module.create_using_tcp("192.0.2.20", autopair=False) is fake_client
+    assert (
+        await lockdown_module.create_using_tcp("192.0.2.20", autopair=False, create_connection_timeout=9.0)
+        is fake_client
+    )
+
+    default_client = TcpLockdownClient(fake_service, host_id="HOST", hostname="192.0.2.20", port=62078)
+    custom_client = TcpLockdownClient(
+        fake_service, host_id="HOST", hostname="192.0.2.20", port=62078, create_connection_timeout=9.0
+    )
+    assert await default_client.create_service_connection(12345) is fake_service
+    assert await custom_client.create_service_connection(12345) is fake_service
+
+    assert forwarded_timeouts == [lockdown_module.DEFAULT_TCP_CONNECT_TIMEOUT, 9.0]
+    assert seen_timeouts == [
+        lockdown_module.DEFAULT_TCP_CONNECT_TIMEOUT,
+        9.0,
+        lockdown_module.DEFAULT_TCP_CONNECT_TIMEOUT,
+        9.0,
+    ]
+    assert lockdown_module.DEFAULT_TCP_CONNECT_TIMEOUT > 1.0

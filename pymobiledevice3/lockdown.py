@@ -97,6 +97,9 @@ RESTORED_SERVICE_TYPE = "com.apple.mobile.restored"
 
 DEFAULT_LABEL = "pymobiledevice3"
 SERVICE_PORT = 62078
+# Devices waking from Wi-Fi power-save routinely need 1-3+ seconds to answer the first TCP SYN,
+# so a 1-second dial timeout drops reachable mobdev2 devices before they respond.
+DEFAULT_TCP_CONNECT_TIMEOUT = 5.0
 
 RECONNECT_RETRY_INTERVAL_SECONDS = 1
 
@@ -1377,6 +1380,7 @@ class TcpLockdownClient(LockdownClient):
         pairing_records_cache_folder: Optional[Path] = None,
         port: int = SERVICE_PORT,
         keep_alive: bool = True,
+        create_connection_timeout: float = DEFAULT_TCP_CONNECT_TIMEOUT,
     ):
         """Initialize a new TcpLockdownClient instance.
 
@@ -1394,11 +1398,13 @@ class TcpLockdownClient(LockdownClient):
         :param pairing_records_cache_folder: Directory used to search for and persist pair records.
         :param port: TCP port of the lockdownd service on the device.
         :param keep_alive: Enable TCP keep-alive so a lost connection is detected.
+        :param create_connection_timeout: Seconds to wait for each TCP service connection to open.
         """
         super().__init__(
             service, host_id, identifier, label, system_buid, pair_record, pairing_records_cache_folder, port
         )
         self._keep_alive = keep_alive
+        self._create_connection_timeout = create_connection_timeout
         self.hostname = hostname
         self.identifier = hostname
         self._heartbeat: Optional[asyncio.Task[None]] = None
@@ -1513,10 +1519,15 @@ class TcpLockdownClient(LockdownClient):
         :param ssl_context: Negotiate TLS with this context before any service traffic.
         :param strip_ssl: Carry the traffic in plaintext once the TLS handshake completes.
         :returns: A connected `ServiceConnection` to this client's hostname, honoring its keep-alive
-            setting.
+            and connect-timeout settings.
         """
         return await ServiceConnection.create_using_tcp(
-            self.hostname, port, keep_alive=self._keep_alive, ssl_context=ssl_context, strip_ssl=strip_ssl
+            self.hostname,
+            port,
+            keep_alive=self._keep_alive,
+            create_connection_timeout=self._create_connection_timeout,
+            ssl_context=ssl_context,
+            strip_ssl=strip_ssl,
         )
 
 
@@ -1703,6 +1714,7 @@ async def create_using_tcp(
     pairing_records_cache_folder: Optional[Path] = None,
     port: int = SERVICE_PORT,
     keep_alive: bool = False,
+    create_connection_timeout: float = DEFAULT_TCP_CONNECT_TIMEOUT,
 ) -> TcpLockdownClient:
     """Connect to a device over TCP (Wi-Fi/network) and return a ready-to-use lockdown client.
 
@@ -1727,10 +1739,13 @@ async def create_using_tcp(
     :param pairing_records_cache_folder: Directory used to search for and persist pair records.
     :param port: TCP port of the lockdownd service on the device.
     :param keep_alive: Enable TCP keep-alive so a lost connection is detected.
+    :param create_connection_timeout: Seconds to wait for the TCP connection to open.
     :returns: A connected TCP lockdown client.
     :raises PairingError: ``autopair`` is set and the device is not paired: it does not pair over the network.
     """
-    service = await ServiceConnection.create_using_tcp(hostname, port, keep_alive=keep_alive)
+    service = await ServiceConnection.create_using_tcp(
+        hostname, port, keep_alive=keep_alive, create_connection_timeout=create_connection_timeout
+    )
     try:
         return await TcpLockdownClient.create(
             service,
@@ -1744,6 +1759,7 @@ async def create_using_tcp(
             port=port,
             hostname=hostname,
             keep_alive=keep_alive,
+            create_connection_timeout=create_connection_timeout,
         )
     except BaseException:
         await service.close()
