@@ -30,6 +30,9 @@ PAIRABLE_SERVICE_NAME = "_apple-pairable._tcp.local."
 REMOTED_SERVICE_NAME = "_remoted._tcp.local."
 OSUTILS = get_os_utils()
 DEFAULT_BONJOUR_TIMEOUT = OSUTILS.bonjour_timeout
+# RFC 6762 section 5.2 starts mDNS query repetition at 1 second so a single dropped Wi-Fi
+# multicast frame or 1-second duplicate-response suppression does not hide a device.
+MDNS_REQUERY_INTERVAL = 1.0
 
 MDNS_PORT = 5353
 MDNS_MCAST_V4 = "224.0.0.251"
@@ -198,17 +201,21 @@ class _Adapters:
         self.adapters: Iterable[ifaddr.Adapter] = ifaddr.get_adapters() if ifaddr is not None else []
 
     def pick_iface_for_ip(self, ip_str: str, family: int, v6_scopeid: Optional[int]) -> Optional[str]:
-        # Prefer scope id for IPv6 link-local
-        if family == socket.AF_INET6 and ip_str.lower().startswith("fe80:") and v6_scopeid:
+        ip = ipaddress.ip_address(ip_str)
+        # Link-local IPv6 addresses share fe80::/64 on every IPv6 interface, so without a packet
+        # scope id matching them by subnet picks an unrelated adapter (such as a VPN tunnel when
+        # Wi-Fi has IPv6 disabled).
+        if family == socket.AF_INET6 and ip.is_link_local:
+            if not v6_scopeid:
+                return None
             try:
                 return socket.if_indextoname(v6_scopeid)
             except OSError:
-                pass
+                return None
 
         # Otherwise, try to match destination ip to local subnet via ifaddr
         if not self.adapters:
             return None
-        ip = ipaddress.ip_address(ip_str)
         best: tuple[Optional[str], int] = (None, -1)  # (name, prefix_len)
         for ad in self.adapters:
             for ipn in ad.ips:
@@ -492,16 +499,31 @@ async def _browse_receive_loop(
             existing.append(Address(ip=ip_str, iface=iface))
 
     try:
-        state.sent = await _send_query_all(
-            transports, build_query(service_type, QTYPE_PTR, unicast=False), skip_interfaces
-        )
+        query = build_query(service_type, QTYPE_PTR, unicast=False)
+        state.sent = await _send_query_all(transports, query, skip_interfaces)
         loop = asyncio.get_running_loop()
-        end = loop.time() + timeout
-        while loop.time() < end:
-            try:
-                data, pkt_addr = await asyncio.wait_for(queue.get(), timeout=end - loop.time())
-            except asyncio.TimeoutError:
+        now = loop.time()
+        end = now + timeout
+        requery_interval = MDNS_REQUERY_INTERVAL
+        next_query = now + requery_interval
+        while True:
+            now = loop.time()
+            if now >= end:
                 break
+            if now >= next_query:
+                if is_multicast_blocked(state.sent, multicast_send_errors(transports)):
+                    next_query = end
+                else:
+                    state.sent += await _send_query_all(transports, query, skip_interfaces)
+                    requery_interval *= 2
+                    next_query = now + requery_interval
+            wait = min(end, next_query) - now
+            if wait <= 0:
+                continue
+            try:
+                data, pkt_addr = await asyncio.wait_for(queue.get(), timeout=wait)
+            except asyncio.TimeoutError:
+                continue
             for rr in parse_mdns_message(data):
                 t = rr.get("type")
                 if t == QTYPE_PTR and rr.get("name") == service_type:

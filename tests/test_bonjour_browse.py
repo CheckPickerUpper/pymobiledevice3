@@ -7,6 +7,7 @@ import socket
 from types import SimpleNamespace
 from typing import Any
 
+import ifaddr
 import pytest
 
 from pymobiledevice3 import bonjour
@@ -266,3 +267,102 @@ async def test_ipv4_queries_leave_by_every_interface(mdns, monkeypatch):
 
     assert sends == ["192.168.137.1", "192.168.1.5"]
     assert sent == 3 and len(errors) == 1
+
+
+def test_unscoped_ipv6_link_local_is_not_matched_to_another_interface(monkeypatch):
+    # When a Wi-Fi interface has IPv6 disabled and a VPN/tunnel has fe80::/64, an AAAA link-local
+    # record inside an IPv4 mDNS packet carries no scope id and must not be tagged with the VPN.
+    adapters = bonjour._Adapters.__new__(bonjour._Adapters)
+    adapters.adapters = [
+        ifaddr.Adapter(
+            name="utun0",
+            nice_name="utun0",
+            ips=[ifaddr.IP(("fe80::1", 0, 4), 64, "utun0")],
+        ),
+        ifaddr.Adapter(
+            name="wlan0",
+            nice_name="wlan0",
+            ips=[ifaddr.IP("192.0.2.10", 24, "wlan0")],
+        ),
+        ifaddr.Adapter(
+            name="en0",
+            nice_name="en0",
+            ips=[ifaddr.IP(("fd00::1", 0, 5), 64, "en0")],
+        ),
+    ]
+
+    def fake_if_indextoname(idx: int) -> str:
+        if idx == 5:
+            return "en0"
+        raise OSError(errno.ENXIO, "No such device or address")
+
+    monkeypatch.setattr(bonjour.socket, "if_indextoname", fake_if_indextoname)
+
+    assert adapters.pick_iface_for_ip("fe80::2", socket.AF_INET6, None) is None
+    assert adapters.pick_iface_for_ip("fe80::2", socket.AF_INET6, 99) is None
+    assert adapters.pick_iface_for_ip("192.0.2.20", socket.AF_INET, None) == "wlan0"
+    assert adapters.pick_iface_for_ip("fd00::2", socket.AF_INET6, None) == "en0"
+    assert adapters.pick_iface_for_ip("fe80::2", socket.AF_INET6, 5) == "en0"
+
+
+async def test_browse_requeries_when_first_query_is_unanswered(mdns, monkeypatch):
+    # Wi-Fi power-save or RFC 6762 duplicate-response suppression can drop the initial query while
+    # unrelated LAN mDNS chatter keeps arriving on the socket.
+    full = MDNSResponder._build_message(
+        [_build_rr(SERVICE, QTYPE_PTR, encode_name(INSTANCE), 120, False)],
+        [
+            _build_rr(INSTANCE, QTYPE_SRV, _encode_srv(0, 0, 62078, "device.local."), 120, True),
+            _build_rr("device.local.", QTYPE_A, socket.inet_aton("192.0.2.10"), 120, True),
+        ],
+    )
+    unrelated = MDNSResponder._build_message(
+        [_build_rr("_other._tcp.local.", QTYPE_PTR, encode_name("other._other._tcp.local."), 120, False)],
+        [],
+    )
+    sent_count = 0
+
+    class _SecondQueryTransport(_FakeTransport):
+        def __init__(self, queue: "asyncio.Queue[tuple[bytes, Any]]") -> None:
+            super().__init__(queue, 0)
+            self._queue = queue
+
+        def sendto(self, data: bytes, addr: Any) -> None:
+            nonlocal sent_count
+            super().sendto(data, addr)
+            sent_count += 1
+            if sent_count == 1:
+                self._queue.put_nowait((unrelated, ("192.0.2.99", 5353)))
+            elif sent_count == 2:
+                self._queue.put_nowait((full, ("192.0.2.10", 5353)))
+
+    async def open_mdns_sockets():
+        queue: asyncio.Queue[tuple[bytes, Any]] = asyncio.Queue()
+        return [(_SecondQueryTransport(queue), SimpleNamespace(family=socket.AF_INET))], queue
+
+    monkeypatch.setattr(bonjour, "_open_mdns_sockets", open_mdns_sockets)
+    monkeypatch.setattr(bonjour, "MDNS_REQUERY_INTERVAL", 0.02)
+
+    instances = await browse_service(SERVICE, timeout=0.15)
+
+    assert sent_count >= 2
+    assert [(instance.instance, instance.port) for instance in instances] == [(INSTANCE, 62078)]
+
+
+async def test_blocked_multicast_does_not_requery(mdns, monkeypatch):
+    sent_count = 0
+
+    class _BlockedTransport(_FakeTransport):
+        def sendto(self, data: bytes, addr: Any) -> None:
+            nonlocal sent_count
+            sent_count += 1
+            super().sendto(data, addr)
+
+    async def open_mdns_sockets():
+        queue: asyncio.Queue[tuple[bytes, Any]] = asyncio.Queue()
+        return [(_BlockedTransport(queue, 10), SimpleNamespace(family=socket.AF_INET))], queue
+
+    monkeypatch.setattr(bonjour, "_open_mdns_sockets", open_mdns_sockets)
+    monkeypatch.setattr(bonjour, "MDNS_REQUERY_INTERVAL", 0.02)
+
+    assert await browse_service(SERVICE, timeout=0.08) == []
+    assert sent_count == 1
